@@ -66,3 +66,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+# Paquetes, compilados y SoundFonts pesados
+*.muxapp
+*.sf2
+*.sf3
+build/
