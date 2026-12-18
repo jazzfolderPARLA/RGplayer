@@ -115,7 +115,7 @@ void SynthEngine::set_reverb(float level) {
     if (!synth_) return;
     fluid_synth_reverb_on(synth_, -1, level > 0.005f ? 1 : 0);
     fluid_synth_set_reverb_group_roomsize(synth_, -1, 0.62);
-    fluid_synth_set_reverb_group_damping(synth_, -1, 0.45);
+    fluid_synth_set_reverb_group_damp(synth_, -1, 0.45);
     fluid_synth_set_reverb_group_width(synth_, -1, 0.85);
     fluid_synth_set_reverb_group_level(synth_, -1, static_cast<double>(level));
 }
