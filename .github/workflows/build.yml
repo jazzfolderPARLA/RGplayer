@@ -1,0 +1,92 @@
+name: Build RGplayer muxapp
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config git curl zip \
+            libsdl2-dev libasound2-dev libglib2.0-dev
+
+      - name: Cache FluidSynth static build
+        id: cache-fs
+        uses: actions/cache@v4
+        with:
+          path: /tmp/fs-install
+          key: fluidsynth-2.3.5-arm64-minimal-v1
+
+      - name: Build FluidSynth 2.3.5 (minimal static)
+        if: steps.cache-fs.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v2.3.5.tar.gz -o fs.tar.gz
+          tar -xzf fs.tar.gz
+          cmake -S fluidsynth-2.3.5 -B fs-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/fs-install \
+            -DBUILD_SHARED_LIBS=OFF \
+            -Denable-alsa=OFF \
+            -Denable-aufile=OFF \
+            -Denable-dbus=OFF \
+            -Denable-jack=OFF \
+            -Denable-ladspa=OFF \
+            -Denable-libinstpatch=OFF \
+            -Denable-libsndfile=OFF \
+            -Denable-network=OFF \
+            -Denable-openmp=OFF \
+            -Denable-oss=OFF \
+            -Denable-pipewire=OFF \
+            -Denable-portaudio=OFF \
+            -Denable-pulseaudio=OFF \
+            -Denable-readline=OFF \
+            -Denable-sdl2=OFF \
+            -Denable-systemd=OFF
+          cmake --build fs-build -j$(nproc)
+          cmake --install fs-build
+
+      - name: Build RGplayer
+        run: |
+          export PKG_CONFIG_PATH="/tmp/fs-install/lib/pkgconfig:/tmp/fs-install/lib/aarch64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+          strip build/rgplayer
+          ldd build/rgplayer
+
+      - name: Package RGplayer.muxapp
+        run: |
+          mkdir -p stage/RGplayer/libs stage/RGplayer/sf2 stage/RGplayer/glyph
+          cp build/rgplayer stage/RGplayer/rgplayer
+          cp muos/mux_launch.sh stage/RGplayer/mux_launch.sh
+          cp muos/mux_lang.ini stage/RGplayer/mux_lang.ini
+          cp muos/glyph/rgplayer.svg stage/RGplayer/glyph/rgplayer.svg
+
+          chmod +x stage/RGplayer/rgplayer stage/RGplayer/mux_launch.sh
+
+          # Copiar solo las libs de glib/pcre como respaldo por si muOS no las incluye
+          for lib in libglib-2.0.so.0 libgthread-2.0.so.0 libpcre.so.3; do
+            FOUND=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
+            if [ -n "$FOUND" ] && [ -f "$FOUND" ]; then
+              cp -L "$FOUND" "stage/RGplayer/libs/$lib"
+            fi
+          done
+
+          echo "Coloca tus archivos .sf2 aqui o en /MUOS/soundfont/" > stage/RGplayer/sf2/README.txt
+
+          cd stage
+          zip -r -0 ../RGplayer.muxapp RGplayer
+
+      - name: Upload RGplayer.muxapp artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RGplayer-muxapp
+          path: RGplayer.muxapp
