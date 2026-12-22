@@ -14,7 +14,7 @@ SETUP_STAGE_OVERLAY
 # Cargar drivers USB-MIDI si se incluyeron en el paquete
 if [ -d "$APP_DIR/kmod" ]; then
     for mod in snd-hwdep.ko snd-usbmidi-lib.ko snd-usb-audio.ko; do
-        [ -f "$APP_DIR/kmod/$mod" ] && insmod "$APP_DIR/kmod/$mod" 2>/dev/null || true
+        [ -f "$APP_DIR/kmod/$mod" ] && insmod -f "$APP_DIR/kmod/$mod" 2>/dev/null || true
     done
 fi
 
