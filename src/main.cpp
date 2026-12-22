@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "ble_midi.hpp"
 #include "config.hpp"
 #include "font8x8.hpp"
 #include "midi.hpp"
@@ -89,6 +90,9 @@ int main(int, char**) {
     MidiInput midi(synth);
     midi.start();
 
+    BleMidi ble(synth);
+    ble.start();
+
     const std::string cfg_path = "./config.ini";
     AppConfig cfg = load_config(cfg_path);
     std::vector<std::string> sf_files = scan_soundfonts();
@@ -107,10 +111,12 @@ int main(int, char**) {
         synth.load_soundfont(sf_files[0]);
     }
 
-    enum MenuRow { ROW_SF2 = 0, ROW_PRESET, ROW_VOLUME, ROW_REVERB, ROW_VELCURVE, ROW_TRANSPOSE, ROW_COUNT };
+    enum MenuRow { ROW_SF2 = 0, ROW_PRESET, ROW_BT, ROW_VOLUME, ROW_REVERB, ROW_VELCURVE, ROW_TRANSPOSE, ROW_COUNT };
     int selected = ROW_SF2;
     bool sf_browser = false;
+    bool bt_browser = false;
     int sf_cursor = 0;
+    int bt_cursor = 0;
     bool l2_held = false, r2_held = false;
     bool start_held = false, select_held = false;
     std::string toast_msg;
@@ -123,15 +129,47 @@ int main(int, char**) {
 
     bool running = true;
     while (running) {
+        std::vector<BleDevice> bt_devs = bt_browser ? ble.devices() : std::vector<BleDevice>{};
+        if (bt_browser && !bt_devs.empty() && bt_cursor >= static_cast<int>(bt_devs.size())) {
+            bt_cursor = static_cast<int>(bt_devs.size()) - 1;
+        }
+
         auto handle_action = [&](int dx, int dy, bool confirm, bool back, bool panic_btn, bool scan_btn) {
             if (panic_btn) {
                 synth.panic();
                 show_toast("MIDI Panic! Todas las notas apagadas");
             }
             if (scan_btn) {
+                if (bt_browser) {
+                    ble.start_scan();
+                    show_toast("Escaneando BLE-MIDI...");
+                    return;
+                }
                 sf_files = scan_soundfonts();
                 sf_browser = !sf_browser;
                 sf_cursor = 0;
+                return;
+            }
+            if (bt_browser) {
+                if (dy != 0 && !bt_devs.empty()) {
+                    bt_cursor = (bt_cursor + dy + static_cast<int>(bt_devs.size())) % static_cast<int>(bt_devs.size());
+                }
+                if (confirm && !bt_devs.empty()) {
+                    const auto& d = bt_devs[bt_cursor];
+                    if (d.connected && ble.is_connected()) {
+                        ble.disconnect_device();
+                        show_toast("BT Desconectado");
+                    } else {
+                        ble.connect_device(d.path);
+                        show_toast("Conectando " + (d.name.empty() ? d.address : d.name));
+                    }
+                    bt_browser = false;
+                }
+                if (back) {
+                    ble.stop_scan();
+                    bt_browser = false;
+                }
+                return;
             }
             if (sf_browser) {
                 if (dy != 0 && !sf_files.empty()) {
@@ -155,6 +193,10 @@ int main(int, char**) {
                 sf_files = scan_soundfonts();
                 sf_browser = true;
                 sf_cursor = 0;
+            } else if (selected == ROW_BT && (confirm || dx != 0)) {
+                bt_browser = true;
+                bt_cursor = 0;
+                ble.start_scan();
             } else if (selected == ROW_PRESET && dx != 0) {
                 synth.select_preset(synth.current_preset_idx() + dx);
             } else if (selected == ROW_VOLUME && dx != 0) {
@@ -248,22 +290,45 @@ int main(int, char**) {
         SDL_RenderFillRect(ren, &topbar);
 
         draw_text(ren, 12, 14, "RGplayer", accent, 2);
-        draw_text(ren, 160, 14,
-                  fit_str(midi.status_text(), 22),
-                  midi.has_device() ? green : warn, 2);
+        std::string top_midi = midi.has_device() ? midi.status_text()
+                             : (ble.is_connected() ? ble.status_text() : "MIDI: USB/BT");
+        bool any_midi = midi.has_device() || ble.is_connected();
+        draw_text(ren, 160, 14, fit_str(top_midi, 22), any_midi ? green : warn, 2);
 
         char vbuf[32];
         std::snprintf(vbuf, sizeof(vbuf), "V:%2d", synth.active_voices());
         draw_text(ren, 556, 14, vbuf, white, 2);
 
-        if (sf_browser) {
+        if (bt_browser) {
+            draw_text(ren, 20, 58, "BLUETOOTH MIDI (BLE) - A: Conectar | Y: Buscar | B: Volver", accent, 1);
+            if (bt_devs.empty()) {
+                draw_text(ren, 20, 100, "Buscando adaptadores BLE-MIDI...", warn, 2);
+                draw_text(ren, 20, 134, "Enciende el adaptador MIDI BT", muted, 2);
+            } else {
+                int start_i = std::max(0, bt_cursor - 4);
+                int end_i = std::min(static_cast<int>(bt_devs.size()), start_i + 8);
+                for (int i = start_i; i < end_i; ++i) {
+                    int y = 86 + (i - start_i) * 30;
+                    if (i == bt_cursor) {
+                        SDL_Rect sel{16, y - 4, 608, 24};
+                        SDL_SetRenderDrawColor(ren, 45, 70, 110, 255);
+                        SDL_RenderFillRect(ren, &sel);
+                    }
+                    const auto& d = bt_devs[i];
+                    std::string tag = d.connected ? "[OK] " : (d.has_midi_uuid ? "[MIDI] " : "[BT] ");
+                    std::string nm = tag + (d.name.empty() ? d.address : d.name);
+                    SDL_Color col = d.connected ? green : (d.has_midi_uuid ? accent : (i == bt_cursor ? white : muted));
+                    draw_text(ren, 24, y, fit_str(nm, 36), col, 2);
+                }
+            }
+        } else if (sf_browser) {
             draw_text(ren, 20, 60, "SELECCIONAR SOUNDFONT (.sf2 / .sf3)", accent, 2);
             if (sf_files.empty()) {
                 draw_text(ren, 20, 110, "No se encontraron archivos .sf2", warn, 2);
                 draw_text(ren, 20, 140, "Copialos en: MUOS/soundfont/", muted, 2);
             } else {
-                int start_i = std::max(0, sf_cursor - 5);
-                int end_i = std::min(static_cast<int>(sf_files.size()), start_i + 10);
+                int start_i = std::max(0, sf_cursor - 4);
+                int end_i = std::min(static_cast<int>(sf_files.size()), start_i + 8);
                 for (int i = start_i; i < end_i; ++i) {
                     int y = 96 + (i - start_i) * 30;
                     if (i == sf_cursor) {
@@ -276,78 +341,79 @@ int main(int, char**) {
                 }
             }
         } else {
-            // Filas de parametros
-            auto draw_row = [&](int idx, const std::string& label, const std::string& val) {
-                int y = 62 + idx * 44;
+            auto draw_row = [&](int idx, const std::string& label, const std::string& val, SDL_Color val_col) {
+                int y = 58 + idx * 40;
                 if (selected == idx) {
-                    SDL_Rect sel{14, y - 6, 436, 32};
+                    SDL_Rect sel{14, y - 5, 436, 28};
                     SDL_SetRenderDrawColor(ren, 38, 56, 86, 255);
                     SDL_RenderFillRect(ren, &sel);
                 }
-                draw_text(ren, 22, y + 2, label, selected == idx ? accent : muted, 2);
-                draw_text(ren, 190, y + 2, val, white, 2);
+                draw_text(ren, 22, y + 1, label, selected == idx ? accent : muted, 2);
+                draw_text(ren, 186, y + 1, val, val_col, 2);
             };
 
-            draw_row(ROW_SF2, "SF2:", fit_str(basename_of(synth.current_sf2_path()), 15));
+            draw_row(ROW_SF2, "SF2:", fit_str(basename_of(synth.current_sf2_path()), 16), white);
 
             std::string p_str = "(sin presets)";
             if (!synth.presets().empty() && synth.current_preset_idx() >= 0) {
                 const auto& pr = synth.presets()[synth.current_preset_idx()];
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%03d:%03d %s", pr.bank, pr.program, pr.name.c_str());
-                p_str = fit_str(pbuf, 15);
+                p_str = fit_str(pbuf, 16);
             }
-            draw_row(ROW_PRESET, "Preset:", p_str);
+            draw_row(ROW_PRESET, "Preset:", p_str, white);
+
+            std::string bt_val = ble.is_connected() ? fit_str(ble.status_text().substr(4), 16) : "Conectar [A]";
+            draw_row(ROW_BT, "BT MIDI:", bt_val, ble.is_connected() ? green : accent);
 
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%3d%%", static_cast<int>(std::lround(synth.volume() * 100.0f)));
-            draw_row(ROW_VOLUME, "Volumen:", buf);
+            draw_row(ROW_VOLUME, "Volumen:", buf, white);
 
             std::snprintf(buf, sizeof(buf), "%3d%%", static_cast<int>(std::lround(synth.reverb() * 100.0f)));
-            draw_row(ROW_REVERB, "Reverb:", buf);
+            draw_row(ROW_REVERB, "Reverb:", buf, white);
 
             if (synth.vel_mode() == VelCurveMode::Fixed100) {
-                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 100");
+                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 100", white);
             } else if (synth.vel_mode() == VelCurveMode::Fixed127) {
-                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 127");
+                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 127", white);
             } else {
                 const char* tag = synth.vel_gamma() < 0.85f ? "Suave"
                                 : (synth.vel_gamma() > 1.15f ? "Dura" : "Lineal");
                 std::snprintf(buf, sizeof(buf), "%s (%.1f)", tag, synth.vel_gamma());
-                draw_row(ROW_VELCURVE, "Vel Curv:", buf);
+                draw_row(ROW_VELCURVE, "Vel Curv:", buf, white);
             }
 
             std::snprintf(buf, sizeof(buf), "%+d st", synth.transpose());
-            draw_row(ROW_TRANSPOSE, "Transpos:", buf);
+            draw_row(ROW_TRANSPOSE, "Transpos:", buf, white);
 
             // Panel derecho: Grafica de curva de velocidad + Sustain + VU
-            SDL_Rect gbox{464, 62, 160, 160};
+            SDL_Rect gbox{464, 58, 160, 160};
             SDL_SetRenderDrawColor(ren, 26, 32, 44, 255);
             SDL_RenderFillRect(ren, &gbox);
             SDL_SetRenderDrawColor(ren, 65, 80, 105, 255);
             SDL_RenderDrawRect(ren, &gbox);
-            draw_text(ren, 474, 70, "VEL CURVE", muted, 1);
+            draw_text(ren, 474, 66, "VEL CURVE", muted, 1);
 
-            int prev_gx = 474, prev_gy = 212;
+            int prev_gx = 474, prev_gy = 208;
             SDL_SetRenderDrawColor(ren, 80, 200, 255, 255);
             for (int v = 1; v <= 127; v += 2) {
                 int mv = synth.map_velocity(v);
                 int gx = 474 + (v * 140) / 127;
-                int gy = 212 - (mv * 124) / 127;
+                int gy = 208 - (mv * 124) / 127;
                 if (v > 1) SDL_RenderDrawLine(ren, prev_gx, prev_gy, gx, gy);
                 prev_gx = gx;
                 prev_gy = gy;
             }
 
-            // Sustain y medidor VU
-            draw_text(ren, 464, 236, synth.sustain_on() ? "SUSTAIN: ON" : "SUSTAIN: OFF",
+            draw_text(ren, 464, 232, synth.sustain_on() ? "SUSTAIN: ON" : "SUSTAIN: OFF",
                       synth.sustain_on() ? green : muted, 1);
 
-            SDL_Rect vu_bg{464, 258, 160, 16};
+            SDL_Rect vu_bg{464, 254, 160, 16};
             SDL_SetRenderDrawColor(ren, 26, 32, 44, 255);
             SDL_RenderFillRect(ren, &vu_bg);
             int vu_w = static_cast<int>(std::clamp(synth.peak_level(), 0.0f, 1.0f) * 160.0f);
-            SDL_Rect vu_fg{464, 258, vu_w, 16};
+            SDL_Rect vu_fg{464, 254, vu_w, 16};
             SDL_SetRenderDrawColor(ren, vu_w > 135 ? 255 : 90, vu_w > 135 ? 90 : 225, 110, 255);
             SDL_RenderFillRect(ren, &vu_fg);
         }
@@ -382,7 +448,6 @@ int main(int, char**) {
             }
         }
 
-        // Pie de pantalla / ayuda
         if (SDL_GetTicks() < toast_until && !toast_msg.empty()) {
             draw_text(ren, 16, 442, fit_str(toast_msg, 38), green, 2);
         } else {
@@ -393,7 +458,6 @@ int main(int, char**) {
         SDL_RenderPresent(ren);
     }
 
-    // Guardar configuracion al salir
     cfg.sf2_path = synth.current_sf2_path();
     cfg.preset_idx = synth.current_preset_idx();
     cfg.volume = synth.volume();
@@ -403,6 +467,7 @@ int main(int, char**) {
     cfg.transpose = synth.transpose();
     save_config(cfg_path, cfg);
 
+    ble.stop();
     midi.stop();
     if (adev != 0) SDL_CloseAudioDevice(adev);
     if (pad) SDL_GameControllerClose(pad);
