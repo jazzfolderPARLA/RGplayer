@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(ALSA REQUIRED alsa)
-pkg_check_modules(GLIB REQUIRED glib-2.0 gthread-2.0)
+pkg_check_modules(GLIB REQUIRED glib-2.0 gthread-2.0 gio-2.0)
 
 find_path(FLUID_INC fluidsynth.h PATHS /tmp/fs-install/include NO_DEFAULT_PATH)
 find_library(FLUID_LIB NAMES fluidsynth libfluidsynth.a PATHS /tmp/fs-install/lib /tmp/fs-install/lib/aarch64-linux-gnu NO_DEFAULT_PATH)
@@ -22,6 +22,7 @@ add_executable(rgplayer
     src/main.cpp
     src/synth.cpp
     src/midi.cpp
+    src/ble_midi.cpp
     src/config.cpp
 )
 
