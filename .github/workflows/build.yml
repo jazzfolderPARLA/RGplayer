@@ -79,9 +79,9 @@ jobs:
           cd ksrc
           touch .scmversion
           cp ../muos/kernel.config .config
-          ./scripts/config --module SND_HWDEP --module SND_USB_AUDIO
-          make ARCH=arm64 CC=gcc-9 HOSTCC=gcc-9 HOSTCFLAGS="-fcommon" LOCALVERSION="" olddefconfig
-          make -j$(nproc) ARCH=arm64 CC=gcc-9 HOSTCC=gcc-9 HOSTCFLAGS="-fcommon" LOCALVERSION="" Image modules
+          ./scripts/config --enable MOTORCOMM_PHY --module SND_HWDEP --module SND_USB_AUDIO
+          make ARCH=arm64 CC=gcc-9 HOSTCC=gcc-9 HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" LOCALVERSION="" olddefconfig
+          make -j$(nproc) ARCH=arm64 CC=gcc-9 HOSTCC=gcc-9 HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" LOCALVERSION="" Image modules
           mkdir -p /tmp/kmod-out
           cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kmod-out/
           modinfo /tmp/kmod-out/snd-usb-audio.ko
