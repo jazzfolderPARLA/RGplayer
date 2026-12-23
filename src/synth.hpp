@@ -31,6 +31,8 @@ public:
     void set_reverb(float level);         // 0.0f .. 1.0f
     void set_vel_gamma(float gamma);      // 0.4f .. 2.4f
     void set_vel_mode(VelCurveMode mode);
+    void set_vel_min(int vmin);           // 1 .. 127
+    void set_vel_max(int vmax);           // 1 .. 127
     void set_transpose(int semitones);    // -24 .. +24
     void set_sustain_invert(bool inv);
     void set_omni(bool omni);
@@ -40,6 +42,8 @@ public:
     float reverb() const { return reverb_.load(); }
     float vel_gamma() const { return vel_gamma_.load(); }
     VelCurveMode vel_mode() const { return static_cast<VelCurveMode>(vel_mode_.load()); }
+    int vel_min() const { return vel_min_.load(); }
+    int vel_max() const { return vel_max_.load(); }
     int transpose() const { return transpose_.load(); }
     bool sustain_invert() const { return sustain_invert_.load(); }
     bool omni() const { return omni_.load(); }
@@ -90,8 +94,8 @@ private:
     std::vector<SfPreset> presets_;
     std::atomic<int> current_preset_idx_{-1};
 
-    std::mutex synth_mutex_; // Solo contiende al cargar SF2
-    std::mutex queue_mutex_; // Cola ultrarrapida (<1 us)
+    std::mutex synth_mutex_;
+    std::mutex queue_mutex_;
     std::vector<SynthEv> ev_queue_;
     std::vector<SynthEv> ev_scratch_;
 
@@ -102,6 +106,8 @@ private:
     std::atomic<float> reverb_{0.35f};
     std::atomic<float> vel_gamma_{1.0f};
     std::atomic<int> vel_mode_{0};
+    std::atomic<int> vel_min_{1};
+    std::atomic<int> vel_max_{127};
     std::atomic<int> transpose_{0};
     std::atomic<bool> sustain_invert_{false};
     std::atomic<bool> omni_{true};
