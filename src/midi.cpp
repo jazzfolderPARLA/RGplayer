@@ -1,554 +1,144 @@
-#include <SDL.h>
-#include <algorithm>
-#include <cmath>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <vector>
-
-#include "ble_midi.hpp"
-#include "config.hpp"
-#include "font8x8.hpp"
 #include "midi.hpp"
-#include "synth.hpp"
+#include <poll.h>
+#include <cstring>
 
-namespace fs = std::filesystem;
+MidiInput::MidiInput(SynthEngine& synth) : synth_(synth) {}
 
-static void audio_callback(void* userdata, Uint8* stream, int len) {
-    auto* synth = static_cast<SynthEngine*>(userdata);
-    int frames = len / (2 * static_cast<int>(sizeof(float)));
-    synth->render(reinterpret_cast<float*>(stream), frames);
+MidiInput::~MidiInput() {
+    stop();
 }
 
-static SDL_AudioDeviceID open_audio(SynthEngine& synth, int samples) {
-    SDL_AudioSpec want{}, have{};
-    want.freq = 48000;
-    want.format = AUDIO_F32SYS;
-    want.channels = 2;
-    want.samples = static_cast<Uint16>(samples);
-    want.callback = audio_callback;
-    want.userdata = &synth;
-    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-    if (dev != 0) SDL_PauseAudioDevice(dev, 0);
-    return dev;
+bool MidiInput::start() {
+    if (snd_seq_open(&seq_, "default", SND_SEQ_OPEN_INPUT, 0) < 0) {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_text_ = "Error ALSA Seq";
+        return false;
+    }
+
+    snd_seq_set_client_name(seq_, "RGplayer");
+    client_id_ = snd_seq_client_id(seq_);
+
+    port_ = snd_seq_create_simple_port(
+        seq_, "MIDI In",
+        SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
+        SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
+
+    if (port_ < 0) {
+        snd_seq_close(seq_);
+        seq_ = nullptr;
+        return false;
+    }
+
+    snd_seq_connect_from(seq_, port_, SND_SEQ_CLIENT_SYSTEM, SND_SEQ_PORT_SYSTEM_ANNOUNCE);
+    scan_and_connect();
+
+    running_.store(true);
+    worker_ = std::thread(&MidiInput::thread_loop, this);
+    return true;
 }
 
-static std::vector<std::string> scan_soundfonts() {
-    std::vector<std::string> dirs = {
-        "/mnt/mmc/MUOS/soundfont",
-        "/mnt/sdcard/MUOS/soundfont",
-        "./sf2"
-    };
-    std::vector<std::string> files;
-    for (const auto& d : dirs) {
-        std::error_code ec;
-        if (!fs::exists(d, ec)) continue;
-        for (const auto& entry : fs::recursive_directory_iterator(d, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::string ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            if (ext == ".sf2" || ext == ".sf3") {
-                files.push_back(entry.path().string());
+void MidiInput::stop() {
+    running_.store(false);
+    if (worker_.joinable()) worker_.join();
+    if (seq_) {
+        snd_seq_close(seq_);
+        seq_ = nullptr;
+    }
+}
+
+std::string MidiInput::status_text() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return status_text_;
+}
+
+void MidiInput::scan_and_connect() {
+    if (!seq_) return;
+
+    snd_seq_client_info_t* cinfo;
+    snd_seq_port_info_t* pinfo;
+    snd_seq_client_info_alloca(&cinfo);
+    snd_seq_port_info_alloca(&pinfo);
+
+    snd_seq_client_info_set_client(cinfo, -1);
+    int connected = 0;
+    std::string first_name;
+
+    while (snd_seq_query_next_client(seq_, cinfo) >= 0) {
+        int cid = snd_seq_client_info_get_client(cinfo);
+        if (cid == client_id_ || cid == SND_SEQ_CLIENT_SYSTEM) continue;
+
+        const char* cname = snd_seq_client_info_get_name(cinfo);
+        if (cname && std::strncmp(cname, "Midi Through", 12) == 0) continue;
+
+        snd_seq_port_info_set_client(pinfo, cid);
+        snd_seq_port_info_set_port(pinfo, -1);
+
+        while (snd_seq_query_next_port(seq_, pinfo) >= 0) {
+            unsigned int caps = snd_seq_port_info_get_capability(pinfo);
+            unsigned int needed = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ;
+            if ((caps & needed) == needed) {
+                int pid = snd_seq_port_info_get_port(pinfo);
+                snd_seq_connect_from(seq_, port_, cid, pid);
+                if (first_name.empty()) {
+                    first_name = cname ? cname : "Teclado MIDI";
+                }
+                ++connected;
             }
         }
     }
-    std::sort(files.begin(), files.end());
-    return files;
+
+    device_count_.store(connected);
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    if (connected > 0) {
+        status_text_ = first_name;
+    } else {
+        status_text_ = "Esperando MIDI (OTG)";
+    }
 }
 
-static int read_cpu_percent(uint64_t& prev_total, uint64_t& prev_busy) {
-    std::ifstream f("/proc/stat");
-    std::string line;
-    if (!std::getline(f, line)) return 0;
-    std::istringstream ss(line);
-    std::string cpu;
-    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, sirq = 0, steal = 0;
-    ss >> cpu >> user >> nice >> sys >> idle >> iowait >> irq >> sirq >> steal;
-    uint64_t total = user + nice + sys + idle + iowait + irq + sirq + steal;
-    uint64_t busy = total - idle - iowait;
-    int pct = 0;
-    if (prev_total > 0 && total > prev_total) {
-        pct = static_cast<int>(((busy - prev_busy) * 100ULL) / (total - prev_total));
-    }
-    prev_total = total;
-    prev_busy = busy;
-    return std::clamp(pct, 0, 100);
-}
+void MidiInput::thread_loop() {
+    int npfds = snd_seq_poll_descriptors_count(seq_, POLLIN);
+    std::vector<pollfd> pfds(npfds);
+    int idle_ticks = 0;
 
-static std::string basename_of(const std::string& p) {
-    if (p.empty()) return "(ninguno)";
-    return fs::path(p).filename().string();
-}
+    while (running_.load()) {
+        snd_seq_poll_descriptors(seq_, pfds.data(), npfds, POLLIN);
+        int ret = poll(pfds.data(), npfds, 100);
 
-static std::string fit_str(const std::string& s, size_t max_len) {
-    if (s.size() <= max_len) return s;
-    return s.substr(0, max_len - 2) + "..";
-}
+        if (ret > 0) {
+            snd_seq_event_t* ev = nullptr;
+            while (snd_seq_event_input_pending(seq_, 1) > 0) {
+                if (snd_seq_event_input(seq_, &ev) < 0 || !ev) break;
 
-int main(int, char**) {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
-        std::fprintf(stderr, "SDL_Init error: %s\n", SDL_GetError());
-        return 1;
-    }
-    SDL_DisableScreenSaver();
-
-    SDL_Window* win = SDL_CreateWindow("RGplayer",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_SHOWN);
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-
-    SDL_GameController* pad = nullptr;
-    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-        if (SDL_IsGameController(i)) {
-            pad = SDL_GameControllerOpen(i);
-            if (pad) break;
-        }
-    }
-
-    const std::string cfg_path = "./config.ini";
-    AppConfig cfg = load_config(cfg_path);
-
-    const int buf_options[4] = {128, 256, 512, 1024};
-    int buf_idx = 1; // 256 por defecto
-    for (int i = 0; i < 4; ++i) {
-        if (buf_options[i] == cfg.buffer_samples) buf_idx = i;
-    }
-
-    SynthEngine synth;
-    synth.init(48000.0);
-    SDL_AudioDeviceID adev = open_audio(synth, buf_options[buf_idx]);
-
-    MidiInput midi(synth);
-    midi.start();
-
-    BleMidi ble(synth);
-    ble.start();
-
-    std::vector<std::string> sf_files = scan_soundfonts();
-
-    synth.set_volume(cfg.volume);
-    synth.set_reverb(cfg.reverb);
-    synth.set_vel_gamma(cfg.vel_gamma);
-    synth.set_vel_mode(static_cast<VelCurveMode>(cfg.vel_mode));
-    synth.set_transpose(cfg.transpose);
-    synth.set_sustain_invert(cfg.sustain_invert);
-
-    if (!cfg.sf2_path.empty() && fs::exists(cfg.sf2_path)) {
-        if (synth.load_soundfont(cfg.sf2_path)) {
-            synth.select_preset(cfg.preset_idx);
-        }
-    } else if (!sf_files.empty()) {
-        synth.load_soundfont(sf_files[0]);
-    }
-
-    enum MenuRow {
-        ROW_SF2 = 0, ROW_PRESET, ROW_BT, ROW_VOLUME, ROW_REVERB,
-        ROW_VELCURVE, ROW_TRANSPOSE, ROW_SUSTAIN, ROW_BUFFER, ROW_COUNT
-    };
-    int selected = ROW_SF2;
-    bool sf_browser = false;
-    bool bt_browser = false;
-    int sf_cursor = 0;
-    int bt_cursor = 0;
-    bool l2_held = false, r2_held = false;
-    bool start_held = false, select_held = false;
-    std::string toast_msg;
-    Uint32 toast_until = 0;
-
-    uint64_t prev_cpu_total = 0, prev_cpu_busy = 0;
-    int cpu_pct = 0;
-    Uint32 next_cpu_ms = 0;
-
-    auto show_toast = [&](const std::string& m) {
-        toast_msg = m;
-        toast_until = SDL_GetTicks() + 2000;
-    };
-
-    bool running = true;
-    while (running) {
-        Uint32 now_ms = SDL_GetTicks();
-        if (now_ms >= next_cpu_ms) {
-            cpu_pct = read_cpu_percent(prev_cpu_total, prev_cpu_busy);
-            next_cpu_ms = now_ms + 500;
-        }
-
-        std::vector<BleDevice> bt_devs = bt_browser ? ble.devices() : std::vector<BleDevice>{};
-        if (bt_browser && !bt_devs.empty() && bt_cursor >= static_cast<int>(bt_devs.size())) {
-            bt_cursor = static_cast<int>(bt_devs.size()) - 1;
-        }
-
-        auto handle_action = [&](int dx, int dy, bool confirm, bool back, bool panic_btn, bool scan_btn) {
-            if (panic_btn) {
-                synth.panic();
-                synth.reset_xruns();
-                show_toast("MIDI Panic! Notas apagadas");
-            }
-            if (scan_btn) {
-                if (bt_browser) {
-                    ble.start_scan();
-                    show_toast("Escaneando BLE-MIDI...");
-                    return;
-                }
-                sf_files = scan_soundfonts();
-                sf_browser = !sf_browser;
-                sf_cursor = 0;
-                return;
-            }
-            if (bt_browser) {
-                if (dy != 0 && !bt_devs.empty()) {
-                    bt_cursor = (bt_cursor + dy + static_cast<int>(bt_devs.size())) % static_cast<int>(bt_devs.size());
-                }
-                if (confirm && !bt_devs.empty()) {
-                    const auto& d = bt_devs[bt_cursor];
-                    if (d.connected && ble.is_connected()) {
-                        ble.disconnect_device();
-                        show_toast("BT Desconectado");
-                    } else {
-                        ble.connect_device(d.path);
-                        show_toast("Conectando " + (d.name.empty() ? d.address : d.name));
-                    }
-                    bt_browser = false;
-                }
-                if (back) {
-                    ble.stop_scan();
-                    bt_browser = false;
-                }
-                return;
-            }
-            if (sf_browser) {
-                if (dy != 0 && !sf_files.empty()) {
-                    sf_cursor = (sf_cursor + dy + static_cast<int>(sf_files.size())) % static_cast<int>(sf_files.size());
-                }
-                if (confirm && !sf_files.empty()) {
-                    if (synth.load_soundfont(sf_files[sf_cursor])) {
-                        show_toast("Cargado: " + basename_of(sf_files[sf_cursor]));
-                    } else {
-                        show_toast("Error al cargar SF2");
-                    }
-                    sf_browser = false;
-                }
-                if (back) sf_browser = false;
-                return;
-            }
-
-            if (dy != 0) selected = (selected + dy + ROW_COUNT) % ROW_COUNT;
-
-            if (selected == ROW_SF2 && (confirm || dx != 0)) {
-                sf_files = scan_soundfonts();
-                sf_browser = true;
-                sf_cursor = 0;
-            } else if (selected == ROW_BT && (confirm || dx != 0)) {
-                bt_browser = true;
-                bt_cursor = 0;
-                ble.start_scan();
-            } else if (selected == ROW_PRESET && dx != 0) {
-                synth.select_preset(synth.current_preset_idx() + dx);
-            } else if (selected == ROW_VOLUME && dx != 0) {
-                synth.set_volume(synth.volume() + dx * 0.05f);
-            } else if (selected == ROW_REVERB && dx != 0) {
-                synth.set_reverb(synth.reverb() + dx * 0.05f);
-            } else if (selected == ROW_VELCURVE && dx != 0) {
-                if (synth.vel_mode() == VelCurveMode::Gamma) {
-                    float ng = synth.vel_gamma() + dx * 0.10f;
-                    if (ng > 2.45f) {
-                        synth.set_vel_mode(VelCurveMode::Fixed100);
-                    } else if (ng < 0.35f) {
-                        synth.set_vel_mode(VelCurveMode::Fixed127);
-                    } else {
-                        synth.set_vel_gamma(ng);
-                    }
-                } else if (synth.vel_mode() == VelCurveMode::Fixed100) {
-                    if (dx > 0) synth.set_vel_mode(VelCurveMode::Fixed127);
-                    else { synth.set_vel_mode(VelCurveMode::Gamma); synth.set_vel_gamma(2.4f); }
-                } else {
-                    if (dx > 0) { synth.set_vel_mode(VelCurveMode::Gamma); synth.set_vel_gamma(0.4f); }
-                    else synth.set_vel_mode(VelCurveMode::Fixed100);
-                }
-            } else if (selected == ROW_TRANSPOSE && dx != 0) {
-                synth.set_transpose(synth.transpose() + dx);
-            } else if (selected == ROW_SUSTAIN && (dx != 0 || confirm)) {
-                synth.set_sustain_invert(!synth.sustain_invert());
-            } else if (selected == ROW_BUFFER && dx != 0) {
-                buf_idx = std::clamp(buf_idx + dx, 0, 3);
-                if (adev != 0) SDL_CloseAudioDevice(adev);
-                synth.reset_xruns();
-                adev = open_audio(synth, buf_options[buf_idx]);
-                show_toast("Buffer: " + std::to_string(buf_options[buf_idx]) + " muestras");
-            }
-        };
-
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) running = false;
-            else if (ev.type == SDL_CONTROLLERDEVICEADDED && !pad) {
-                pad = SDL_GameControllerOpen(ev.cdevice.which);
-            } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
-                switch (ev.cbutton.button) {
-                    case SDL_CONTROLLER_BUTTON_DPAD_UP:    handle_action(0, -1, false, false, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  handle_action(0,  1, false, false, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  handle_action(-1, 0, false, false, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: handle_action( 1, 0, false, false, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_A:          handle_action(0, 0, true, false, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_B:          handle_action(0, 0, false, true, false, false); break;
-                    case SDL_CONTROLLER_BUTTON_X:          handle_action(0, 0, false, false, true, false); break;
-                    case SDL_CONTROLLER_BUTTON_Y:          handle_action(0, 0, false, false, false, true); break;
-                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  synth.select_preset(synth.current_preset_idx() - 1); break;
-                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: synth.select_preset(synth.current_preset_idx() + 1); break;
-                    case SDL_CONTROLLER_BUTTON_START:  start_held = true; break;
-                    case SDL_CONTROLLER_BUTTON_BACK:   select_held = true; break;
-                    case SDL_CONTROLLER_BUTTON_GUIDE:  running = false; break;
-                    default: break;
-                }
-                if (start_held && select_held) running = false;
-            } else if (ev.type == SDL_CONTROLLERBUTTONUP) {
-                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_START) start_held = false;
-                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) select_held = false;
-            } else if (ev.type == SDL_CONTROLLERAXISMOTION) {
-                if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) {
-                    bool now = ev.caxis.value > 16000;
-                    if (now && !l2_held) synth.set_transpose(synth.transpose() - 1);
-                    l2_held = now;
-                } else if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
-                    bool now = ev.caxis.value > 16000;
-                    if (now && !r2_held) synth.set_transpose(synth.transpose() + 1);
-                    r2_held = now;
-                }
-            } else if (ev.type == SDL_KEYDOWN) {
-                switch (ev.key.keysym.sym) {
-                    case SDLK_UP:     handle_action(0, -1, false, false, false, false); break;
-                    case SDLK_DOWN:   handle_action(0,  1, false, false, false, false); break;
-                    case SDLK_LEFT:   handle_action(-1, 0, false, false, false, false); break;
-                    case SDLK_RIGHT:  handle_action( 1, 0, false, false, false, false); break;
-                    case SDLK_RETURN: handle_action(0, 0, true, false, false, false); break;
-                    case SDLK_ESCAPE: running = false; break;
-                    default: break;
+                switch (ev->type) {
+                    case SND_SEQ_EVENT_NOTEON:
+                        synth_.note_on(ev->data.note.channel, ev->data.note.note, ev->data.note.velocity);
+                        break;
+                    case SND_SEQ_EVENT_NOTEOFF:
+                        synth_.note_off(ev->data.note.channel, ev->data.note.note);
+                        break;
+                    case SND_SEQ_EVENT_CONTROLLER:
+                        synth_.control_change(ev->data.control.channel, ev->data.control.param, ev->data.control.value);
+                        break;
+                    case SND_SEQ_EVENT_PITCHBEND:
+                        synth_.pitch_bend(ev->data.control.channel, ev->data.control.value + 8192);
+                        break;
+                    case SND_SEQ_EVENT_PORT_START:
+                    case SND_SEQ_EVENT_PORT_EXIT:
+                    case SND_SEQ_EVENT_CLIENT_START:
+                    case SND_SEQ_EVENT_CLIENT_EXIT:
+                        scan_and_connect();
+                        break;
+                    default:
+                        break;
                 }
             }
-        }
-
-        SDL_SetRenderDrawColor(ren, 18, 22, 30, 255);
-        SDL_RenderClear(ren);
-
-        SDL_Color white{240, 244, 248, 255};
-        SDL_Color muted{140, 152, 170, 255};
-        SDL_Color accent{80, 200, 255, 255};
-        SDL_Color green{90, 225, 140, 255};
-        SDL_Color warn{255, 190, 80, 255};
-        SDL_Color red{255, 95, 95, 255};
-
-        // Barra superior
-        SDL_Rect topbar{0, 0, 640, 40};
-        SDL_SetRenderDrawColor(ren, 28, 34, 46, 255);
-        SDL_RenderFillRect(ren, &topbar);
-
-        draw_text(ren, 10, 12, "RGplayer v0.3", accent, 2);
-        std::string top_midi = midi.has_device() ? midi.status_text()
-                             : (ble.is_connected() ? ble.status_text() : "Sin MIDI");
-        bool any_midi = midi.has_device() || ble.is_connected();
-        draw_text(ren, 228, 12, fit_str(top_midi, 18), any_midi ? green : warn, 2);
-
-        char vbuf[32];
-        std::snprintf(vbuf, sizeof(vbuf), "V:%2d", synth.active_voices());
-        draw_text(ren, 558, 12, vbuf, white, 2);
-
-        if (bt_browser) {
-            draw_text(ren, 20, 56, "BLUETOOTH MIDI (BLE) - A: Conectar | Y: Buscar | B: Volver", accent, 1);
-            if (bt_devs.empty()) {
-                draw_text(ren, 20, 100, "Buscando adaptadores BLE-MIDI...", warn, 2);
-                draw_text(ren, 20, 134, "Enciende el adaptador MIDI BT", muted, 2);
-            } else {
-                int start_i = std::max(0, bt_cursor - 4);
-                int end_i = std::min(static_cast<int>(bt_devs.size()), start_i + 8);
-                for (int i = start_i; i < end_i; ++i) {
-                    int y = 84 + (i - start_i) * 30;
-                    if (i == bt_cursor) {
-                        SDL_Rect sel{16, y - 4, 608, 24};
-                        SDL_SetRenderDrawColor(ren, 45, 70, 110, 255);
-                        SDL_RenderFillRect(ren, &sel);
-                    }
-                    const auto& d = bt_devs[i];
-                    std::string tag = d.connected ? "[OK] " : (d.has_midi_uuid ? "[MIDI] " : "[BT] ");
-                    std::string nm = tag + (d.name.empty() ? d.address : d.name);
-                    SDL_Color col = d.connected ? green : (d.has_midi_uuid ? accent : (i == bt_cursor ? white : muted));
-                    draw_text(ren, 24, y, fit_str(nm, 36), col, 2);
-                }
-            }
-        } else if (sf_browser) {
-            draw_text(ren, 20, 56, "SELECCIONAR SOUNDFONT (.sf2 / .sf3)", accent, 2);
-            if (sf_files.empty()) {
-                draw_text(ren, 20, 110, "No se encontraron archivos .sf2", warn, 2);
-                draw_text(ren, 20, 140, "Copialos en: MUOS/soundfont/", muted, 2);
-            } else {
-                int start_i = std::max(0, sf_cursor - 4);
-                int end_i = std::min(static_cast<int>(sf_files.size()), start_i + 8);
-                for (int i = start_i; i < end_i; ++i) {
-                    int y = 92 + (i - start_i) * 30;
-                    if (i == sf_cursor) {
-                        SDL_Rect sel{16, y - 4, 608, 24};
-                        SDL_SetRenderDrawColor(ren, 45, 70, 110, 255);
-                        SDL_RenderFillRect(ren, &sel);
-                    }
-                    draw_text(ren, 24, y, fit_str(basename_of(sf_files[i]), 36),
-                              i == sf_cursor ? white : muted, 2);
-                }
-            }
+            idle_ticks = 0;
         } else {
-            auto draw_row = [&](int idx, const std::string& label, const std::string& val, SDL_Color val_col) {
-                int y = 48 + idx * 32;
-                if (selected == idx) {
-                    SDL_Rect sel{14, y - 4, 436, 24};
-                    SDL_SetRenderDrawColor(ren, 38, 56, 86, 255);
-                    SDL_RenderFillRect(ren, &sel);
-                }
-                draw_text(ren, 22, y, label, selected == idx ? accent : muted, 2);
-                draw_text(ren, 184, y, val, val_col, 2);
-            };
-
-            draw_row(ROW_SF2, "SF2:", fit_str(basename_of(synth.current_sf2_path()), 16), white);
-
-            std::string p_str = "(sin presets)";
-            if (!synth.presets().empty() && synth.current_preset_idx() >= 0) {
-                const auto& pr = synth.presets()[synth.current_preset_idx()];
-                char pbuf[64];
-                std::snprintf(pbuf, sizeof(pbuf), "%03d:%03d %s", pr.bank, pr.program, pr.name.c_str());
-                p_str = fit_str(pbuf, 16);
-            }
-            draw_row(ROW_PRESET, "Preset:", p_str, white);
-
-            std::string bt_raw = ble.status_text();
-            std::string bt_val = ble.is_connected()
-                ? fit_str(bt_raw.size() > 4 ? bt_raw.substr(4) : bt_raw, 16)
-                : "Conectar [A]";
-            draw_row(ROW_BT, "BT MIDI:", bt_val, ble.is_connected() ? green : accent);
-
-            char buf[48];
-            std::snprintf(buf, sizeof(buf), "%3d%%", static_cast<int>(std::lround(synth.volume() * 100.0f)));
-            draw_row(ROW_VOLUME, "Volumen:", buf, white);
-
-            std::snprintf(buf, sizeof(buf), "%3d%%", static_cast<int>(std::lround(synth.reverb() * 100.0f)));
-            draw_row(ROW_REVERB, "Reverb:", buf, white);
-
-            if (synth.vel_mode() == VelCurveMode::Fixed100) {
-                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 100", white);
-            } else if (synth.vel_mode() == VelCurveMode::Fixed127) {
-                draw_row(ROW_VELCURVE, "Vel Curv:", "Fija 127", white);
-            } else {
-                const char* tag = synth.vel_gamma() < 0.85f ? "Suave"
-                                : (synth.vel_gamma() > 1.15f ? "Dura" : "Lineal");
-                std::snprintf(buf, sizeof(buf), "%s (%.1f)", tag, synth.vel_gamma());
-                draw_row(ROW_VELCURVE, "Vel Curv:", buf, white);
-            }
-
-            std::snprintf(buf, sizeof(buf), "%+d st", synth.transpose());
-            draw_row(ROW_TRANSPOSE, "Transpos:", buf, white);
-
-            draw_row(ROW_SUSTAIN, "Sustain:", synth.sustain_invert() ? "Invertido" : "Normal", white);
-
-            float ms = (buf_options[buf_idx] / 48.0f);
-            std::snprintf(buf, sizeof(buf), "%d (%.1fms)", buf_options[buf_idx], ms);
-            draw_row(ROW_BUFFER, "Buffer:", buf, white);
-
-            // Panel derecho: Curva + Sustain + VU + CPU/DSP
-            SDL_Rect gbox{464, 48, 160, 154};
-            SDL_SetRenderDrawColor(ren, 26, 32, 44, 255);
-            SDL_RenderFillRect(ren, &gbox);
-            SDL_SetRenderDrawColor(ren, 65, 80, 105, 255);
-            SDL_RenderDrawRect(ren, &gbox);
-            draw_text(ren, 474, 56, "VEL CURVE", muted, 1);
-
-            int prev_gx = 474, prev_gy = 192;
-            SDL_SetRenderDrawColor(ren, 80, 200, 255, 255);
-            for (int v = 1; v <= 127; v += 2) {
-                int mv = synth.map_velocity(v);
-                int gx = 474 + (v * 140) / 127;
-                int gy = 192 - (mv * 118) / 127;
-                if (v > 1) SDL_RenderDrawLine(ren, prev_gx, prev_gy, gx, gy);
-                prev_gx = gx;
-                prev_gy = gy;
-            }
-
-            draw_text(ren, 464, 214, synth.sustain_on() ? "SUSTAIN: ON" : "SUSTAIN: OFF",
-                      synth.sustain_on() ? green : muted, 1);
-
-            SDL_Rect vu_bg{464, 232, 160, 14};
-            SDL_SetRenderDrawColor(ren, 26, 32, 44, 255);
-            SDL_RenderFillRect(ren, &vu_bg);
-            int vu_w = static_cast<int>(std::clamp(synth.peak_level(), 0.0f, 1.0f) * 160.0f);
-            SDL_Rect vu_fg{464, 232, vu_w, 14};
-            SDL_SetRenderDrawColor(ren, vu_w > 135 ? 255 : 90, vu_w > 135 ? 90 : 225, 110, 255);
-            SDL_RenderFillRect(ren, &vu_fg);
-
-            int dsp = synth.dsp_load_pct();
-            int xr = synth.xruns();
-            std::snprintf(buf, sizeof(buf), "CPU: %3d%%", cpu_pct);
-            draw_text(ren, 464, 260, buf, cpu_pct > 80 ? warn : white, 2);
-
-            std::snprintf(buf, sizeof(buf), "DSP: %3d%%", dsp);
-            draw_text(ren, 464, 284, buf, dsp >= 85 ? red : (dsp >= 60 ? warn : green), 2);
-
-            std::snprintf(buf, sizeof(buf), "XRUN:%d", xr);
-            draw_text(ren, 464, 308, buf, xr > 0 ? warn : muted, 2);
-        }
-
-        // Teclado visual (A0 = 21 .. C8 = 108)
-        const int kb_y = 346;
-        int wx = 20;
-        for (int k = 21; k <= 108; ++k) {
-            int n = k % 12;
-            bool is_black = (n == 1 || n == 3 || n == 6 || n == 8 || n == 10);
-            if (!is_black) {
-                SDL_Rect wk{wx, kb_y, 10, 62};
-                if (synth.key_active(k)) SDL_SetRenderDrawColor(ren, 80, 200, 255, 255);
-                else SDL_SetRenderDrawColor(ren, 225, 230, 238, 255);
-                SDL_RenderFillRect(ren, &wk);
-                SDL_SetRenderDrawColor(ren, 40, 45, 55, 255);
-                SDL_RenderDrawRect(ren, &wk);
-                wx += 11;
+            if (++idle_ticks >= 20) {
+                idle_ticks = 0;
+                scan_and_connect();
             }
         }
-        wx = 20;
-        for (int k = 21; k <= 108; ++k) {
-            int n = k % 12;
-            bool is_black = (n == 1 || n == 3 || n == 6 || n == 8 || n == 10);
-            if (is_black) {
-                SDL_Rect bk{wx - 4, kb_y, 7, 38};
-                if (synth.key_active(k)) SDL_SetRenderDrawColor(ren, 255, 180, 60, 255);
-                else SDL_SetRenderDrawColor(ren, 25, 28, 36, 255);
-                SDL_RenderFillRect(ren, &bk);
-            } else {
-                wx += 11;
-            }
-        }
-
-        if (SDL_GetTicks() < toast_until && !toast_msg.empty()) {
-            draw_text(ren, 16, 434, fit_str(toast_msg, 38), green, 2);
-        } else {
-            draw_text(ren, 14, 428, "D-Pad: Ajustar | L1/R1: Preset | L2/R2: Transp", muted, 1);
-            draw_text(ren, 14, 446, "Y: SF2 | X: Panic/Reset XRUN | START+SELECT: Salir", muted, 1);
-        }
-
-        SDL_RenderPresent(ren);
     }
-
-    cfg.sf2_path = synth.current_sf2_path();
-    cfg.preset_idx = synth.current_preset_idx();
-    cfg.volume = synth.volume();
-    cfg.reverb = synth.reverb();
-    cfg.vel_gamma = synth.vel_gamma();
-    cfg.vel_mode = static_cast<int>(synth.vel_mode());
-    cfg.transpose = synth.transpose();
-    cfg.buffer_samples = buf_options[buf_idx];
-    cfg.sustain_invert = synth.sustain_invert();
-    save_config(cfg_path, cfg);
-
-    ble.stop();
-    midi.stop();
-    if (adev != 0) SDL_CloseAudioDevice(adev);
-    if (pad) SDL_GameControllerClose(pad);
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
-    SDL_Quit();
-    return 0;
 }
