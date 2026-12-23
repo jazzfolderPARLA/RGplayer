@@ -8,6 +8,8 @@ struct AppConfig {
     float reverb = 0.35f;
     float vel_gamma = 1.0f;
     int vel_mode = 0;
+    int vel_min = 1;
+    int vel_max = 127;
     int transpose = 0;
     int buffer_samples = 256;
     bool sustain_invert = false;
