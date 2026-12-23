@@ -9,6 +9,8 @@ struct AppConfig {
     float vel_gamma = 1.0f;
     int vel_mode = 0;
     int transpose = 0;
+    int buffer_samples = 256;
+    bool sustain_invert = false;
 };
 
 AppConfig load_config(const std::string& path);
