@@ -19,6 +19,8 @@ AppConfig load_config(const std::string& path) {
             else if (k == "reverb") cfg.reverb = std::stof(v);
             else if (k == "vel_gamma") cfg.vel_gamma = std::stof(v);
             else if (k == "vel_mode") cfg.vel_mode = std::stoi(v);
+            else if (k == "vel_min") cfg.vel_min = std::stoi(v);
+            else if (k == "vel_max") cfg.vel_max = std::stoi(v);
             else if (k == "transpose") cfg.transpose = std::stoi(v);
             else if (k == "buffer_samples") cfg.buffer_samples = std::stoi(v);
             else if (k == "sustain_invert") cfg.sustain_invert = (std::stoi(v) != 0);
@@ -36,6 +38,8 @@ void save_config(const std::string& path, const AppConfig& cfg) {
     out << "reverb=" << cfg.reverb << "\n";
     out << "vel_gamma=" << cfg.vel_gamma << "\n";
     out << "vel_mode=" << cfg.vel_mode << "\n";
+    out << "vel_min=" << cfg.vel_min << "\n";
+    out << "vel_max=" << cfg.vel_max << "\n";
     out << "transpose=" << cfg.transpose << "\n";
     out << "buffer_samples=" << cfg.buffer_samples << "\n";
     out << "sustain_invert=" << (cfg.sustain_invert ? 1 : 0) << "\n";
