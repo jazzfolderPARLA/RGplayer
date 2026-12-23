@@ -85,7 +85,6 @@ jobs:
           mkdir -p /tmp/kmod-out
           cp sound/core/snd-hwdep.ko sound/usb/snd-usbmidi-lib.ko sound/usb/snd-usb-audio.ko /tmp/kmod-out/
           modinfo /tmp/kmod-out/snd-usb-audio.ko
-          modprobe --dump-modversions /tmp/kmod-out/snd-usb-audio.ko | grep module_layout || true
 
       - name: Build RGplayer
         run: |
@@ -97,7 +96,7 @@ jobs:
 
       - name: Package RGplayer.muxapp
         run: |
-          mkdir -p stage/RGplayer/libs stage/RGplayer/sf2 stage/RGplayer/glyph stage/RGplayer/kmod
+          mkdir -p stage/RGplayer/sf2 stage/RGplayer/glyph stage/RGplayer/kmod
           cp build/rgplayer stage/RGplayer/rgplayer
           cp muos/mux_launch.sh stage/RGplayer/mux_launch.sh
           cp muos/mux_lang.ini stage/RGplayer/mux_lang.ini
@@ -108,14 +107,6 @@ jobs:
           fi
 
           chmod +x stage/RGplayer/rgplayer stage/RGplayer/mux_launch.sh
-
-          for lib in libglib-2.0.so.0 libgthread-2.0.so.0 libgio-2.0.so.0 libpcre.so.3; do
-            FOUND=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
-            if [ -n "$FOUND" ] && [ -f "$FOUND" ]; then
-              cp -L "$FOUND" "stage/RGplayer/libs/$lib"
-            fi
-          done
-
           echo "Coloca tus archivos .sf2 aqui o en /MUOS/soundfont/" > stage/RGplayer/sf2/README.txt
 
           cd stage
