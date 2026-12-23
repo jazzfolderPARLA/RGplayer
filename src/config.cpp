@@ -1,6 +1,5 @@
 #include "config.hpp"
 #include <fstream>
-#include <sstream>
 
 AppConfig load_config(const std::string& path) {
     AppConfig cfg;
@@ -21,6 +20,8 @@ AppConfig load_config(const std::string& path) {
             else if (k == "vel_gamma") cfg.vel_gamma = std::stof(v);
             else if (k == "vel_mode") cfg.vel_mode = std::stoi(v);
             else if (k == "transpose") cfg.transpose = std::stoi(v);
+            else if (k == "buffer_samples") cfg.buffer_samples = std::stoi(v);
+            else if (k == "sustain_invert") cfg.sustain_invert = (std::stoi(v) != 0);
         } catch (...) {}
     }
     return cfg;
@@ -36,4 +37,6 @@ void save_config(const std::string& path, const AppConfig& cfg) {
     out << "vel_gamma=" << cfg.vel_gamma << "\n";
     out << "vel_mode=" << cfg.vel_mode << "\n";
     out << "transpose=" << cfg.transpose << "\n";
+    out << "buffer_samples=" << cfg.buffer_samples << "\n";
+    out << "sustain_invert=" << (cfg.sustain_invert ? 1 : 0) << "\n";
 }
